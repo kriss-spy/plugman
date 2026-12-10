@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -552,3 +553,71 @@ func assertNoRecovery(t *testing.T, vault string) {
 		t.Fatalf("recovery remains at %s: %v", path, err)
 	}
 }
+
+func TestApplyRejectsChangedStagedAssetsBeforeMutation(t *testing.T) {
+	for _, name := range []string{"main.js", "manifest.json", "styles.css"} {
+		t.Run(name, func(t *testing.T) {
+			vault := newVault(t, []string{"demo"})
+			plugin := filepath.Join(vault, ".obsidian", "plugins", "demo")
+			writePlugin(t, plugin, "demo", "1.0.0", true)
+			stage := filepath.Join(vault, "download")
+			writePlugin(t, stage, "demo", "2.0.0", true)
+			digests, err := assetDigests(stage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file, err := os.OpenFile(filepath.Join(stage, name), os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Whitespace also changes the manifest hash while keeping valid JSON.
+			_, err = file.WriteString(" ")
+			if closeErr := file.Close(); err != nil || closeErr != nil {
+				t.Fatalf("tamper fixture: %v %v", err, closeErr)
+			}
+			outcome, err := New().Apply(context.Background(), PreparedChange{
+				VaultRoot: vault, PluginID: "demo", Kind: Update, StagedDir: stage, AssetDigests: digests,
+			})
+			if err == nil || !strings.Contains(err.Error(), "checksum mismatch") || outcome.Changed || outcome.Restored {
+				t.Fatalf("outcome=%+v error=%v", outcome, err)
+			}
+			assertManifestVersion(t, plugin, "1.0.0")
+			assertEnabled(t, vault, []string{"demo"})
+			assertNoRecovery(t, vault)
+		})
+	}
+}
+
+func TestApplyRestoresTamperedInstalledAssetsBeforeRuntimeCommit(t *testing.T) {
+	for _, name := range []string{"main.js", "manifest.json", "styles.css"} {
+		t.Run(name, func(t *testing.T) {
+			vault := newVault(t, []string{"demo"})
+			plugin := filepath.Join(vault, ".obsidian", "plugins", "demo")
+			writePlugin(t, plugin, "demo", "1.0.0", true)
+			stage := filepath.Join(vault, "download")
+			writePlugin(t, stage, "demo", "2.0.0", true)
+			digests, err := assetDigests(stage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			engine := New()
+			engine.afterReplacement = func() error { return os.WriteFile(filepath.Join(plugin, name), []byte("tampered"), 0o600) }
+			runtime := &integrityRuntime{}
+			outcome, err := engine.ApplyLive(context.Background(), PreparedChange{
+				VaultRoot: vault, PluginID: "demo", Kind: Update, StagedDir: stage, AssetDigests: digests,
+			}, runtime)
+			if err == nil || !strings.Contains(err.Error(), "checksum mismatch") || !outcome.Restored || outcome.Changed || runtime.committed || !runtime.restored {
+				t.Fatalf("outcome=%+v runtime=%+v error=%v", outcome, runtime, err)
+			}
+			assertManifestVersion(t, plugin, "1.0.0")
+			assertEnabled(t, vault, []string{"demo"})
+			assertNoRecovery(t, vault)
+		})
+	}
+}
+
+type integrityRuntime struct{ committed, restored bool }
+
+func (*integrityRuntime) Prepare(context.Context) error    { return nil }
+func (r *integrityRuntime) Commit(context.Context) error   { r.committed = true; return nil }
+func (r *integrityRuntime) Rollback(context.Context) error { r.restored = true; return nil }

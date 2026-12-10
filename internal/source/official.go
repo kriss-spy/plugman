@@ -25,6 +25,7 @@ type OfficialConfig struct {
 	RegistryURL      string
 	RawBaseURL       string
 	GitHubAPIBaseURL string
+	CacheDir         string
 }
 
 const (
@@ -51,8 +52,9 @@ type Manifest struct {
 
 // AssetRef identifies a release asset without downloading its contents.
 type AssetRef struct {
-	Name string
-	URL  string
+	Name   string
+	URL    string
+	Digest string
 }
 
 // ReleaseAssets are the files needed to install an Obsidian plugin.
@@ -118,6 +120,7 @@ type OfficialResolver struct {
 	registryURL      string
 	rawBaseURL       string
 	githubAPIBaseURL string
+	cache            *httpCache
 	registryMu       sync.Mutex
 	registry         []registryEntry
 	registryLoaded   bool
@@ -135,6 +138,12 @@ func NewOfficialResolver(config OfficialConfig) *OfficialResolver {
 		config.GitHubAPIBaseURL = DefaultGitHubAPIBaseURL
 	}
 	client := config.Client
+	var cache *httpCache
+	if config.CacheDir != "" {
+		cache = newHTTPCache(config.CacheDir)
+	} else if client == nil {
+		cache = defaultHTTPCache()
+	}
 	if client == nil {
 		client = defaultHTTPClient(config.GitHubAPIBaseURL)
 	}
@@ -143,6 +152,7 @@ func NewOfficialResolver(config OfficialConfig) *OfficialResolver {
 		registryURL:      strings.TrimRight(config.RegistryURL, "/"),
 		rawBaseURL:       strings.TrimRight(config.RawBaseURL, "/"),
 		githubAPIBaseURL: strings.TrimRight(config.GitHubAPIBaseURL, "/"),
+		cache:            cache,
 	}
 }
 
@@ -177,8 +187,9 @@ type githubRelease struct {
 }
 
 type githubAsset struct {
-	Name string `json:"name"`
-	URL  string `json:"browser_download_url"`
+	Name   string `json:"name"`
+	URL    string `json:"browser_download_url"`
+	Digest string `json:"digest"`
 }
 
 // Recognize checks exact community-directory membership without resolving a
@@ -253,7 +264,7 @@ func (r *OfficialResolver) loadRegistry(ctx context.Context) ([]registryEntry, e
 		return r.registry, nil
 	}
 	var registry []registryEntry
-	if err := r.getJSON(ctx, "fetch official directory", r.registryURL, &registry); err != nil {
+	if err := fetchCachedJSON(ctx, r.client, r.cache, "fetch official directory", r.registryURL, registryMetadataLimit, &registry); err != nil {
 		return nil, err
 	}
 	r.registry = registry
@@ -566,7 +577,7 @@ func requiredAssets(githubAssets []githubAsset) (ReleaseAssets, error) {
 		if asset.URL == "" {
 			continue
 		}
-		ref := AssetRef{Name: asset.Name, URL: asset.URL}
+		ref := AssetRef{Name: asset.Name, URL: asset.URL, Digest: asset.Digest}
 		switch asset.Name {
 		case "main.js":
 			assets.MainJS = ref

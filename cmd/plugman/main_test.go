@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +14,8 @@ import (
 
 	"github.com/kriss-spy/plugman/internal/manager"
 	"github.com/kriss-spy/plugman/internal/obsidian"
+	"github.com/kriss-spy/plugman/internal/source"
+	"github.com/kriss-spy/plugman/internal/stage"
 )
 
 func TestMain(m *testing.M) {
@@ -242,4 +247,78 @@ func cliVaultWithPlugin(t *testing.T, id string, enabled bool) string {
 		t.Fatal(err)
 	}
 	return vault
+}
+
+func TestChecksumPolicyFlagsAndWarnings(t *testing.T) {
+	previousHook := configHook
+	defer func() { configHook = previousHook }()
+	configHook = func(config manager.Config) manager.Config {
+		config = previousHook(config)
+		config.TargetVersion = checksumTarget{}
+		config.Official = checksumResolver{}
+		config.Stager = stage.New(stage.Config{Client: checksumAssets{}})
+		return config
+	}
+	for _, command := range []string{"install", "update"} {
+		for _, strict := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/strict=%t", command, strict), func(t *testing.T) {
+				vault := emptyVault(t)
+				if command == "update" {
+					plugin := filepath.Join(vault, ".obsidian", "plugins", "demo")
+					if err := os.MkdirAll(plugin, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(plugin, "manifest.json"), []byte(`{"id":"demo","version":"0.9.0"}`), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				args := []string{command, "--dry-run"}
+				if strict {
+					args = append(args, "--require-checksums")
+				}
+				args = append(args, "demo")
+				var stdout, stderr bytes.Buffer
+				code := run(args, vault, &stdout, &stderr)
+				if strict {
+					if code != 1 || !strings.Contains(stderr.String(), "no published SHA-256 checksum") || stdout.Len() != 0 {
+						t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+					}
+				} else if code != 0 || !strings.Contains(stderr.String(), "warning:") || !strings.Contains(stderr.String(), "cannot be verified") || !strings.Contains(stdout.String(), "demo") {
+					t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+				}
+				if strings.Contains(stdout.String(), "warning:") {
+					t.Fatal("warning leaked into stdout")
+				}
+			})
+		}
+	}
+}
+
+type checksumTarget struct{}
+
+func (checksumTarget) Latest(context.Context) (string, error) { return "1.8.0", nil }
+
+type checksumResolver struct{}
+
+func (checksumResolver) Lookup(context.Context, string) (source.OfficialPlugin, error) {
+	return source.OfficialPlugin{ID: "demo", Repository: "owner/demo"}, nil
+}
+func (checksumResolver) ResolveExact(ctx context.Context, _ source.OfficialPlugin, _ string, target source.Target) (source.Release, error) {
+	return checksumResolver{}.Resolve(ctx, "demo", target)
+}
+func (checksumResolver) Resolve(context.Context, string, source.Target) (source.Release, error) {
+	base := "https://github.com/owner/demo/releases/download/1.0.0/"
+	return source.Release{PluginID: "demo", Repository: "owner/demo", Version: "1.0.0", MinimumObsidianVersion: "1.0.0",
+		Assets: source.ReleaseAssets{Manifest: source.AssetRef{Name: "manifest.json", URL: base + "manifest.json"}, MainJS: source.AssetRef{Name: "main.js", URL: base + "main.js"}},
+	}, nil
+}
+
+type checksumAssets struct{}
+
+func (checksumAssets) Do(request *http.Request) (*http.Response, error) {
+	body := "plugin code"
+	if strings.HasSuffix(request.URL.Path, "manifest.json") {
+		body = `{"id":"demo","name":"Demo","version":"1.0.0","minAppVersion":"1.0.0"}`
+	}
+	return &http.Response{StatusCode: http.StatusOK, Request: request, Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body))}, nil
 }

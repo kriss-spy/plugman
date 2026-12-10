@@ -2,6 +2,7 @@ package manager_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -288,8 +290,8 @@ func TestInstallDryRunReportsAssetPreflightFailureBeforePrintingPlan(t *testing.
 			vaultRoot := newVault(t)
 			release := officialRelease("demo", "1.0.0")
 			release.Assets = source.ReleaseAssets{
-				Manifest: source.AssetRef{Name: "manifest.json", URL: "https://github.com/owner/demo/releases/download/1.0.0/manifest.json"},
-				MainJS:   source.AssetRef{Name: "main.js", URL: "https://github.com/owner/demo/releases/download/1.0.0/main.js"},
+				Manifest: source.AssetRef{Name: "manifest.json", URL: "https://github.com/owner/demo/releases/download/1.0.0/manifest.json", Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(test.assets["/owner/demo/releases/download/1.0.0/manifest.json"])))},
+				MainJS:   source.AssetRef{Name: "main.js", URL: "https://github.com/owner/demo/releases/download/1.0.0/main.js", Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(test.assets["/owner/demo/releases/download/1.0.0/main.js"])))},
 			}
 			stager := stage.New(stage.Config{Client: assetDoer{assets: test.assets}})
 			changer := &fakeChanger{}
@@ -1476,6 +1478,10 @@ func officialRelease(id, version string) source.Release {
 		PluginID: id, Repository: "owner/" + id, Version: version,
 		MinimumObsidianVersion: "1.0.0", ReleaseURL: "https://github.com/owner/" + id + "/releases/tag/" + version,
 		ReleaseManifest: source.Manifest{ID: id, Name: id, Version: version},
+		Assets: source.ReleaseAssets{
+			Manifest: source.AssetRef{Name: "manifest.json", Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(fmt.Sprintf(`{"id":%q,"version":%q}`, id, version))))},
+			MainJS:   source.AssetRef{Name: "main.js", Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("plugin")))},
+		},
 	}
 }
 
@@ -1518,7 +1524,14 @@ func (f *fakeStager) PreflightDryRun(_ context.Context, _ string, releases []sou
 		}
 		writeFile(f.t, filepath.Join(directory, "manifest.json"), fmt.Sprintf(`{"id":%q,"version":%q}`, release.PluginID, release.Version))
 		writeFile(f.t, filepath.Join(directory, "main.js"), "plugin")
-		f.prepared = append(f.prepared, stage.Prepared{Release: release, Dir: directory, BatchRoot: batch})
+		manifest, err := os.ReadFile(filepath.Join(directory, "manifest.json"))
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		release.Assets.Manifest = source.AssetRef{Name: "manifest.json", Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(manifest))}
+		release.Assets.MainJS = source.AssetRef{Name: "main.js", Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("plugin")))}
+		release.Assets.Styles = nil
+		f.prepared = append(f.prepared, stage.Prepared{Release: release, AssetDigests: map[string]string{"manifest.json": release.Assets.Manifest.Digest, "main.js": release.Assets.MainJS.Digest}, Dir: directory, BatchRoot: batch})
 	}
 	return f.prepared, nil
 }
@@ -1540,7 +1553,14 @@ func (f *fakeStager) Preflight(_ context.Context, vaultRoot string, releases []s
 		}
 		writeFile(f.t, filepath.Join(directory, "manifest.json"), fmt.Sprintf(`{"id":%q,"version":%q}`, release.PluginID, release.Version))
 		writeFile(f.t, filepath.Join(directory, "main.js"), "plugin")
-		f.prepared = append(f.prepared, stage.Prepared{Release: release, Dir: directory, BatchRoot: batch})
+		manifest, err := os.ReadFile(filepath.Join(directory, "manifest.json"))
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		release.Assets.Manifest = source.AssetRef{Name: "manifest.json", Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(manifest))}
+		release.Assets.MainJS = source.AssetRef{Name: "main.js", Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("plugin")))}
+		release.Assets.Styles = nil
+		f.prepared = append(f.prepared, stage.Prepared{Release: release, AssetDigests: map[string]string{"manifest.json": release.Assets.Manifest.Digest, "main.js": release.Assets.MainJS.Digest}, Dir: directory, BatchRoot: batch})
 	}
 	return f.prepared, nil
 }
@@ -1728,4 +1748,213 @@ func (f *fakeChanger) pluginIDs() []string {
 		ids[index] = f.requests[index].PluginID
 	}
 	return ids
+}
+
+func TestMutationsVerifyWholeBatchAndApplyChecksumPolicy(t *testing.T) {
+	for _, kind := range []model.OperationKind{model.OperationInstall, model.OperationUpdate} {
+		for _, strict := range []bool{false, true} {
+			for _, dryRun := range []bool{false, true} {
+				for _, problem := range []string{"", "missing digest", "tampered download", "malformed digest"} {
+					t.Run(fmt.Sprintf("%s/strict=%t/dryRun=%t/%s", kind, strict, dryRun, problem), func(t *testing.T) {
+						vaultRoot := newVault(t)
+						assets := map[string]string{}
+						releases := map[string]source.Release{}
+						for _, id := range []string{"first", "second"} {
+							if kind == model.OperationUpdate {
+								writeFile(t, filepath.Join(vaultRoot, ".obsidian", "plugins", id, "manifest.json"), fmt.Sprintf(`{"id":%q,"version":"0.9.0"}`, id))
+								writeFile(t, filepath.Join(vaultRoot, ".obsidian", "plugins", id, "main.js"), "prior code")
+							}
+							release := officialRelease(id, "1.0.0")
+							base := "/owner/" + id + "/releases/download/1.0.0/"
+							manifest := fmt.Sprintf(`{"id":%q,"name":%q,"version":"1.0.0","minAppVersion":"1.0.0"}`, id, id)
+							assets[base+"manifest.json"] = manifest
+							assets[base+"main.js"] = "plugin code"
+							release.Assets = source.ReleaseAssets{
+								Manifest: source.AssetRef{Name: "manifest.json", URL: "https://github.com" + base + "manifest.json", Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(manifest)))},
+								MainJS:   source.AssetRef{Name: "main.js", URL: "https://github.com" + base + "main.js", Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("plugin code")))},
+							}
+							if id == "second" {
+								if problem == "missing digest" {
+									release.Assets.MainJS.Digest = ""
+								}
+								if problem == "malformed digest" {
+									release.Assets.MainJS.Digest = "sha256:bad"
+								}
+								if problem == "tampered download" {
+									assets[base+"main.js"] = "malicious replacement"
+								}
+							}
+							releases[id] = release
+						}
+						var warnings []string
+						configured := manager.NewWithConfig(vaultRoot, manager.Config{
+							Official:   &mapOfficialResolver{releases: releases},
+							Stager:     stage.New(stage.Config{Client: assetDoer{assets: assets}}),
+							LiveClient: &fakeLiveClient{probeErr: obsidian.ErrObsidianNotRunning},
+							Warn:       func(message string) { warnings = append(warnings, message) },
+						})
+						operation := model.Operation{Kind: kind,
+							Install: model.InstallOptions{Inputs: []string{"first", "second"}, ObsidianVersion: "1.8.0", DryRun: dryRun, RequireChecksums: strict},
+							Update:  model.UpdateOptions{Inputs: []string{"first", "second"}, ObsidianVersion: "1.8.0", DryRun: dryRun, RequireChecksums: strict},
+						}
+						report, err := configured.Run(context.Background(), operation)
+						failure := problem == "tampered download" || problem == "malformed digest" || (strict && problem == "missing digest")
+						if failure {
+							if err == nil || report.Category != model.ResultPreflightFailure {
+								t.Fatalf("report=%+v error=%v", report, err)
+							}
+						} else if err != nil || report.Category != model.ResultSuccess {
+							t.Fatalf("report=%+v error=%v", report, err)
+						}
+						if problem == "missing digest" && !strict {
+							if len(warnings) != 1 || !strings.Contains(warnings[0], `plugin "second"`) || !strings.Contains(warnings[0], "main.js") || !strings.Contains(warnings[0], "cannot be verified") {
+								t.Fatalf("warnings=%v", warnings)
+							}
+						} else if len(warnings) != 0 {
+							t.Fatalf("unexpected warnings=%v", warnings)
+						}
+						for _, id := range []string{"first", "second"} {
+							path := filepath.Join(vaultRoot, ".obsidian", "plugins", id)
+							if (failure || dryRun) && kind == model.OperationInstall {
+								if _, err := os.Stat(path); !os.IsNotExist(err) {
+									t.Fatalf("unexpected plugin mutation: %s %v", path, err)
+								}
+							} else {
+								expected := "plugin code"
+								if failure || dryRun {
+									expected = "prior code"
+								}
+								body, err := os.ReadFile(filepath.Join(path, "main.js"))
+								if err != nil || string(body) != expected {
+									t.Fatalf("installed code=%q expected=%q error=%v", body, expected, err)
+								}
+							}
+						}
+						if dryRun {
+							if _, err := os.Stat(filepath.Join(vaultRoot, ".obsidian", ".plugman")); !os.IsNotExist(err) {
+								t.Fatalf("dry-run created Plugman state: %v", err)
+							}
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestInstallClearsStaleEnabledIDWithoutEnableFlag(t *testing.T) {
+	vaultRoot := t.TempDir()
+	writeFile(t, filepath.Join(vaultRoot, ".obsidian", "community-plugins.json"), `["demo","other"]`)
+	stager := &fakeStager{t: t}
+	configured := manager.NewWithConfig(vaultRoot, manager.Config{
+		Official:   &fakeOfficialResolver{release: officialRelease("demo", "1.0.0")},
+		Stager:     stager,
+		LiveClient: &fakeLiveClient{probeErr: obsidian.ErrObsidianNotRunning},
+	})
+	report, err := configured.Run(context.Background(), model.Operation{
+		Kind:    model.OperationInstall,
+		Install: model.InstallOptions{Inputs: []string{"demo"}, ObsidianVersion: "1.8.0"},
+	})
+	if err != nil || report.Category != model.ResultSuccess {
+		t.Fatalf("install failed: report=%+v err=%v", report, err)
+	}
+	list, err := configured.Run(context.Background(), model.Operation{Kind: model.OperationList})
+	if err != nil || len(list.Plugins) != 1 || list.Plugins[0].Enabled == nil || *list.Plugins[0].Enabled {
+		t.Fatalf("expected newly installed plugin to be disabled, got %+v err=%v", list.Plugins, err)
+	}
+	raw, err := os.ReadFile(filepath.Join(vaultRoot, ".obsidian", "community-plugins.json"))
+	if err != nil || string(raw) != `["other"]` {
+		t.Fatalf("expected stale ID removed from community-plugins.json, got %q err=%v", raw, err)
+	}
+}
+
+type inspectTrackingOfficialResolver struct {
+	mu           sync.Mutex
+	inspected    map[string]source.Release
+	inspectErrs  map[string]error
+	resolved     map[string]source.Release
+	inspectCalls []string
+	resolveCalls []string
+}
+
+func (r *inspectTrackingOfficialResolver) Recognize(_ context.Context, id string) (bool, error) {
+	_, ok := r.resolved[id]
+	if !ok {
+		_, ok = r.inspected[id]
+	}
+	return ok, nil
+}
+
+func (r *inspectTrackingOfficialResolver) Lookup(_ context.Context, id string) (source.OfficialPlugin, error) {
+	return source.OfficialPlugin{ID: id, Repository: "owner/" + id}, nil
+}
+
+func (r *inspectTrackingOfficialResolver) Inspect(_ context.Context, id string, _ source.Target) (source.Release, error) {
+	r.mu.Lock()
+	r.inspectCalls = append(r.inspectCalls, id)
+	r.mu.Unlock()
+	if err := r.inspectErrs[id]; err != nil {
+		return source.Release{}, err
+	}
+	return r.inspected[id], nil
+}
+
+func (r *inspectTrackingOfficialResolver) Resolve(_ context.Context, id string, _ source.Target) (source.Release, error) {
+	r.mu.Lock()
+	r.resolveCalls = append(r.resolveCalls, id)
+	r.mu.Unlock()
+	return r.resolved[id], nil
+}
+
+func (r *inspectTrackingOfficialResolver) ResolveExact(_ context.Context, plugin source.OfficialPlugin, version string, _ source.Target) (source.Release, error) {
+	return officialRelease(plugin.ID, version), nil
+}
+
+func TestUpdateUsesInspectForAlreadyCurrentOfficialPlugins(t *testing.T) {
+	vaultRoot := t.TempDir()
+	for _, plugin := range []struct{ id, ver string }{
+		{"current", "1.0.0"},
+		{"outdated", "1.0.0"},
+		{"transferred", "1.0.0"},
+	} {
+		dir := filepath.Join(vaultRoot, ".obsidian", "plugins", plugin.id)
+		writeFile(t, filepath.Join(dir, "manifest.json"), fmt.Sprintf(`{"id":%q,"version":%q}`, plugin.id, plugin.ver))
+		writeFile(t, filepath.Join(dir, "main.js"), "old")
+	}
+	writeFile(t, filepath.Join(vaultRoot, ".obsidian", "community-plugins.json"), `[]`)
+
+	resolver := &inspectTrackingOfficialResolver{
+		inspected: map[string]source.Release{
+			"current":  officialRelease("current", "1.0.0"),
+			"outdated": officialRelease("outdated", "2.0.0"),
+		},
+		inspectErrs: map[string]error{
+			"transferred": errors.New("raw 404 after repo transfer"),
+		},
+		resolved: map[string]source.Release{
+			"outdated":    officialRelease("outdated", "2.0.0"),
+			"transferred": officialRelease("transferred", "1.0.0"),
+		},
+	}
+	configured := manager.NewWithConfig(vaultRoot, manager.Config{
+		Official:            resolver,
+		OfficialRecognition: resolver,
+		Stager:              &fakeStager{t: t},
+		LiveClient:          &fakeLiveClient{probeErr: obsidian.ErrObsidianNotRunning},
+	})
+	report, err := configured.Run(context.Background(), model.Operation{
+		Kind:   model.OperationUpdate,
+		Update: model.UpdateOptions{ObsidianVersion: "1.8.0"},
+	})
+	if err != nil || report.Category != model.ResultSuccess {
+		t.Fatalf("update failed: report=%+v err=%v", report, err)
+	}
+	for _, id := range resolver.resolveCalls {
+		if id == "current" {
+			t.Fatalf("already-current plugin should not call install-grade Resolve; resolveCalls=%v", resolver.resolveCalls)
+		}
+	}
+	if len(resolver.resolveCalls) != 2 {
+		t.Fatalf("expected Resolve only for outdated and transferred plugins, got %v", resolver.resolveCalls)
+	}
 }

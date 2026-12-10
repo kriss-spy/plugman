@@ -58,7 +58,7 @@ https://github.com/kriss-spy/obsidian-opencode
 
 ### `plugman install <inputs...>`
 
-Options: `--enable`, `--allow-downgrade`, `--dry-run`.
+Options: `--enable`, `--allow-downgrade`, `--require-checksums`, `--dry-run`.
 
 - At least one Plugin Input is required.
 - A missing unversioned plugin is installed at the newest compatible release.
@@ -70,7 +70,7 @@ Options: `--enable`, `--allow-downgrade`, `--dry-run`.
 
 ### `plugman update [inputs...]`
 
-Options: `--enabled`, `--allow-downgrade`, `--dry-run`.
+Options: `--enabled`, `--allow-downgrade`, `--require-checksums`, `--dry-run`.
 
 - With no inputs, update every installed plugin with a resolvable source: official community directory or GitHub Source Record.
 - `--enabled` limits a bare update to enabled plugins.
@@ -142,7 +142,12 @@ Options: `--enabled`, `--latest`, `--force`.
 - Plugman installs GitHub Release assets only.
 - A valid release requires `main.js` and `manifest.json`; `styles.css` is optional.
 - Plugman never clones the repository, builds source, or runs repository build scripts.
+- Plugman verifies each installed asset against GitHub's SHA-256 digest when available.
+- Missing digests produce a warning and permit installation by default. `--require-checksums` makes missing digests fail preflight.
+- Malformed or unsupported digests and checksum mismatches always fail preflight, including during `--dry-run`.
+- Local hashes capture downloaded bytes for installation checks. They do not substitute for missing published digests.
 - The downloaded manifest ID and version must agree with the resolved release.
+- Before enabling or reloading a plugin, Plugman verifies that installed assets match the downloaded bytes and any published checksums.
 - Obsidian version and desktop compatibility are validated before mutation.
 - A GitHub install writes `.plugman.json` inside the plugin folder with repository and selected-release provenance.
 - The Source Record is not a lockfile and does not constrain future resolution.

@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -285,4 +286,70 @@ func (d *recordingDoer) Do(request *http.Request) (*http.Response, error) {
 		Body:       io.NopCloser(strings.NewReader(response.body)),
 		Request:    finalRequest,
 	}, nil
+}
+
+func TestReleaseAssetsRetainGitHubDigests(t *testing.T) {
+	var release githubRelease
+	if err := json.Unmarshal([]byte(`{"assets":[
+		{"name":"manifest.json","browser_download_url":"manifest","digest":"sha256:manifest"},
+		{"name":"main.js","browser_download_url":"main","digest":"sha256:main"},
+		{"name":"styles.css","browser_download_url":"styles","digest":"sha256:styles"}
+	]}`), &release); err != nil {
+		t.Fatal(err)
+	}
+	assets, err := requiredAssets(release.Assets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if assets.Manifest.Digest != "sha256:manifest" || assets.MainJS.Digest != "sha256:main" || assets.Styles == nil || assets.Styles.Digest != "sha256:styles" {
+		t.Fatalf("release digests were lost: %+v", assets)
+	}
+}
+
+func TestGitHubResolveNewestSortsDescendingBeforeFetchingManifests(t *testing.T) {
+	doer := &recordingDoer{
+		responses: map[string]fakeResponse{
+			"https://api.github.com/repos/owner/repo": {
+				body: `{"full_name":"owner/repo"}`,
+			},
+			// Releases returned in ascending order (1.0.0, 1.5.0, 2.0.0).
+			"https://api.github.com/repos/owner/repo/releases?per_page=100&page=1": {
+				body: `[
+					{"tag_name":"1.0.0","html_url":"https://github.com/owner/repo/releases/tag/1.0.0","assets":[
+						{"name":"manifest.json","browser_download_url":"https://github.com/owner/repo/releases/download/1.0.0/manifest.json"},
+						{"name":"main.js","browser_download_url":"https://github.com/owner/repo/releases/download/1.0.0/main.js"}
+					]},
+					{"tag_name":"1.5.0","html_url":"https://github.com/owner/repo/releases/tag/1.5.0","assets":[
+						{"name":"manifest.json","browser_download_url":"https://github.com/owner/repo/releases/download/1.5.0/manifest.json"},
+						{"name":"main.js","browser_download_url":"https://github.com/owner/repo/releases/download/1.5.0/main.js"}
+					]},
+					{"tag_name":"2.0.0","html_url":"https://github.com/owner/repo/releases/tag/2.0.0","assets":[
+						{"name":"manifest.json","browser_download_url":"https://github.com/owner/repo/releases/download/2.0.0/manifest.json"},
+						{"name":"main.js","browser_download_url":"https://github.com/owner/repo/releases/download/2.0.0/main.js"}
+					]}
+				]`,
+			},
+			// Only 2.0.0/manifest.json should be fetched; 1.0.0 and 1.5.0 are intentionally absent.
+			"https://github.com/owner/repo/releases/download/2.0.0/manifest.json": {
+				body: `{"id":"demo","name":"Demo","version":"2.0.0","minAppVersion":"1.5.0"}`,
+			},
+		},
+	}
+	resolver := NewGitHubResolver(GitHubConfig{Client: doer})
+	release, _, err := resolver.Resolve(context.Background(), "https://github.com/owner/repo", Target{ObsidianVersion: "1.8.0"})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if release.Version != "2.0.0" {
+		t.Fatalf("expected 2.0.0, got %s", release.Version)
+	}
+	manifestFetches := 0
+	for _, req := range doer.requests {
+		if strings.HasSuffix(req, "/manifest.json") {
+			manifestFetches++
+		}
+	}
+	if manifestFetches != 1 {
+		t.Fatalf("expected exactly 1 manifest fetch, got %d: %v", manifestFetches, doer.requests)
+	}
 }

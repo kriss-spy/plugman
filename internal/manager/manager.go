@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/kriss-spy/plugman/internal/change"
@@ -214,22 +215,46 @@ func (m *manager) install(ctx context.Context, batch change.Batch, plugins []mod
 	}
 	report, err := m.mutate(ctx, batch, plugins, mutationOptions{
 		inputs: options.Inputs, obsidianVersion: options.ObsidianVersion, enable: options.Enable,
-		allowDowngrade: options.AllowDowngrade, dryRun: options.DryRun,
+		requireChecksums: options.RequireChecksums, allowDowngrade: options.AllowDowngrade, dryRun: options.DryRun,
 	})
 	return preflightReport(report, plugins, err)
 }
 
 func (m *manager) update(ctx context.Context, batch change.Batch, plugins []model.PluginObservation, options model.UpdateOptions) (model.Report, error) {
 	if len(options.Inputs) == 0 {
-		inputs, err := m.installedInputs(ctx, plugins, options.EnabledOnly)
-		if err != nil {
-			return preflightReport(model.Report{}, plugins, err)
+		if options.ObsidianVersion == "" {
+			type targetResult struct {
+				version string
+				err     error
+			}
+			targetDone := make(chan targetResult, 1)
+			go func() {
+				version, err := m.target.Latest(ctx)
+				targetDone <- targetResult{version: version, err: err}
+			}()
+			inputs, err := m.installedInputs(ctx, plugins, options.EnabledOnly)
+			target := <-targetDone
+			if err != nil {
+				return preflightReport(model.Report{}, plugins, err)
+			}
+			options.Inputs = inputs
+			if len(inputs) > 0 {
+				if target.err != nil {
+					return preflightReport(model.Report{}, plugins, target.err)
+				}
+				options.ObsidianVersion = target.version
+			}
+		} else {
+			inputs, err := m.installedInputs(ctx, plugins, options.EnabledOnly)
+			if err != nil {
+				return preflightReport(model.Report{}, plugins, err)
+			}
+			options.Inputs = inputs
 		}
-		options.Inputs = inputs
 	}
 	report, err := m.mutate(ctx, batch, plugins, mutationOptions{
 		inputs: options.Inputs, obsidianVersion: options.ObsidianVersion, update: true,
-		allowDowngrade: options.AllowDowngrade, dryRun: options.DryRun,
+		requireChecksums: options.RequireChecksums, allowDowngrade: options.AllowDowngrade, dryRun: options.DryRun,
 	})
 	return preflightReport(report, plugins, err)
 }
@@ -590,12 +615,13 @@ func officialNotFound(err error) bool {
 }
 
 type mutationOptions struct {
-	inputs          []string
-	obsidianVersion string
-	enable          bool
-	update          bool
-	allowDowngrade  bool
-	dryRun          bool
+	inputs           []string
+	obsidianVersion  string
+	enable           bool
+	update           bool
+	allowDowngrade   bool
+	requireChecksums bool
+	dryRun           bool
 }
 
 type resolvedPlan struct {
@@ -625,7 +651,18 @@ func (m *manager) mutate(ctx context.Context, batch change.Batch, plugins []mode
 		return report, nil
 	}
 	if options.obsidianVersion == "" {
-		options.obsidianVersion, err = m.target.Latest(ctx)
+		firstOfficialID := ""
+		for _, declaration := range declarations {
+			if declaration.Kind == plugininput.Official {
+				firstOfficialID = declaration.ID
+				break
+			}
+		}
+		if firstOfficialID != "" && m.recognizer != nil {
+			options.obsidianVersion, err, _ = m.targetAndWarmOfficial(ctx, firstOfficialID)
+		} else {
+			options.obsidianVersion, err = m.target.Latest(ctx)
+		}
 		if err != nil {
 			return model.Report{}, err
 		}
@@ -636,10 +673,54 @@ func (m *manager) mutate(ctx context.Context, batch change.Batch, plugins []mode
 			installed[*plugin.ID] = plugin
 		}
 	}
+	type declarationResolution struct {
+		release      source.Release
+		pluginSource model.PluginSource
+		err          error
+	}
+	resolutions := make([]declarationResolution, len(declarations))
+	resolveCtx, cancelResolve := context.WithCancel(ctx)
+	defer cancelResolve()
+	const maxResolveConcurrency = 6
+	workers := min(len(declarations), maxResolveConcurrency)
+	if workers <= 1 {
+		for index, declaration := range declarations {
+			release, pluginSource, resolveErr := m.resolveDeclarationForMutation(resolveCtx, declaration, options.obsidianVersion, installed, options)
+			resolutions[index] = declarationResolution{release: release, pluginSource: pluginSource, err: resolveErr}
+			if resolveErr != nil {
+				break
+			}
+		}
+	} else {
+		jobs := make(chan int)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for index := range jobs {
+					if resolveCtx.Err() != nil {
+						resolutions[index].err = resolveCtx.Err()
+						continue
+					}
+					release, pluginSource, resolveErr := m.resolveDeclarationForMutation(resolveCtx, declarations[index], options.obsidianVersion, installed, options)
+					resolutions[index] = declarationResolution{release: release, pluginSource: pluginSource, err: resolveErr}
+					if resolveErr != nil {
+						cancelResolve()
+					}
+				}
+			}()
+		}
+		for index := range declarations {
+			jobs <- index
+		}
+		close(jobs)
+		wg.Wait()
+	}
 	resolved := make([]resolvedPlan, 0, len(declarations))
 	resolvedIndexes := make(map[string]int, len(declarations))
-	for _, declaration := range declarations {
-		release, pluginSource, resolveErr := m.resolveDeclaration(ctx, declaration, options.obsidianVersion)
+	for index, declaration := range declarations {
+		release, pluginSource, resolveErr := resolutions[index].release, resolutions[index].pluginSource, resolutions[index].err
 		if resolveErr != nil {
 			return model.Report{}, fmt.Errorf("resolve %s: %w", declaration.Origin.Input, resolveErr)
 		}
@@ -690,6 +771,32 @@ func (m *manager) mutate(ctx context.Context, batch change.Batch, plugins []mode
 		changes = append(changes, plannedMutation{planned: item.planned, release: item.release, reportIndex: reportIndex})
 		releases = append(releases, item.release)
 	}
+	for _, release := range releases {
+		missing := []string{}
+		assets := []source.AssetRef{release.Assets.Manifest, release.Assets.MainJS}
+		if release.Assets.Styles != nil {
+			assets = append(assets, *release.Assets.Styles)
+		}
+		for _, asset := range assets {
+			if asset.Digest == "" {
+				name := asset.Name
+				if name == "" {
+					name = "release asset"
+				}
+				missing = append(missing, name)
+			}
+		}
+		if len(missing) == 0 {
+			continue
+		}
+		if options.requireChecksums {
+			report.Category = model.ResultPreflightFailure
+			return report, fmt.Errorf("plugin %q release %s has no published SHA-256 checksum for %s (--require-checksums)", release.PluginID, release.Version, strings.Join(missing, ", "))
+		}
+		if m.warn != nil {
+			m.warn(fmt.Sprintf("warning: plugin %q release %s has no published checksum for %s; downloaded bytes cannot be verified against GitHub metadata; use --require-checksums to refuse", release.PluginID, release.Version, strings.Join(missing, ", ")))
+		}
+	}
 	var prepared []stage.Prepared
 	if options.dryRun {
 		prepared, err = m.stager.PreflightDryRun(ctx, m.vaultRoot, releases)
@@ -714,12 +821,16 @@ func (m *manager) mutate(ctx context.Context, batch change.Batch, plugins []mode
 			kind = change.Update
 		}
 		enabled := change.PreserveEnabled
-		if kind == change.Install && options.enable {
-			enabled = change.Enable
+		if kind == change.Install {
+			if options.enable {
+				enabled = change.Enable
+			} else {
+				enabled = change.Disable
+			}
 		}
 		preparedChanges[index] = change.PreparedChange{
 			VaultRoot: m.vaultRoot, PluginID: item.planned.ID, Kind: kind,
-			StagedDir: prepared[index].Dir, Enabled: enabled, SourceRecord: sourceRecord(item.planned.Source),
+			AssetDigests: prepared[index].AssetDigests, StagedDir: prepared[index].Dir, Enabled: enabled, SourceRecord: sourceRecord(item.planned.Source),
 		}
 	}
 	for _, preparedChange := range preparedChanges {
@@ -816,11 +927,29 @@ func (m *manager) prepareRuntime(ctx context.Context, changes []runtimeChange) (
 		}
 		return false, nil, fmt.Errorf("cannot safely coordinate running Obsidian: %w", err)
 	}
+	var inspected []obsidian.PluginState
+	if batchInspector, ok := m.liveClient.(obsidian.BatchInspector); ok && len(changes) > 1 {
+		ids := make([]string, len(changes))
+		for index, planned := range changes {
+			ids[index] = planned.id
+		}
+		var err error
+		inspected, err = batchInspector.InspectBatch(ctx, ids)
+		if err != nil {
+			return false, nil, fmt.Errorf("inspect running plugins: %w", err)
+		}
+	}
 	states := make([]obsidian.PluginState, len(changes))
 	for index, planned := range changes {
-		state, err := m.liveClient.Inspect(ctx, planned.id)
-		if err != nil {
-			return false, nil, fmt.Errorf("inspect running plugin %q: %w", planned.id, err)
+		var state obsidian.PluginState
+		if inspected != nil {
+			state = inspected[index]
+		} else {
+			var err error
+			state, err = m.liveClient.Inspect(ctx, planned.id)
+			if err != nil {
+				return false, nil, fmt.Errorf("inspect running plugin %q: %w", planned.id, err)
+			}
 		}
 		if planned.currentVersion == nil {
 			if state.IsQuiescedCache() {
@@ -979,6 +1108,22 @@ func (m *manager) info(ctx context.Context, plugins []model.PluginObservation, o
 		break
 	}
 	return model.Report{SchemaVersion: 1, Plugins: plugins, Info: &info}, nil
+}
+
+func (m *manager) resolveDeclarationForMutation(ctx context.Context, declaration plugininput.Declaration, obsidianVersion string, installed map[string]model.PluginObservation, options mutationOptions) (source.Release, model.PluginSource, error) {
+	if options.update && declaration.Kind == plugininput.Official && declaration.Version == "" {
+		if current, exists := installed[declaration.ID]; exists && current.Status == model.PluginValid && current.Version != nil {
+			if inspector, ok := m.official.(OfficialInspector); ok {
+				inspected, err := inspector.Inspect(ctx, declaration.ID, source.Target{ObsidianVersion: obsidianVersion})
+				if err == nil && inspected.Version == *current.Version {
+					repository := "https://github.com/" + inspected.Repository
+					releaseURL := inspected.ReleaseURL
+					return inspected, model.PluginSource{Kind: model.SourceOfficial, Repository: &repository, Release: &releaseURL}, nil
+				}
+			}
+		}
+	}
+	return m.resolveDeclaration(ctx, declaration, obsidianVersion)
 }
 
 func (m *manager) resolveDeclaration(ctx context.Context, declaration plugininput.Declaration, obsidianVersion string) (source.Release, model.PluginSource, error) {

@@ -128,6 +128,7 @@ func runInstall(args []string, vaultRoot string, stdout, stderr io.Writer) int {
 	enable := flags.Bool("enable", false, "enable newly installed plugins")
 	allowDowngrade := flags.Bool("allow-downgrade", false, "allow exact versions older than installed")
 	dryRun := flags.Bool("dry-run", false, "resolve and print the plan without changing the Vault")
+	requireChecksums := flags.Bool("require-checksums", false, "refuse release assets without published SHA-256 checksums")
 	if exitCode, done := parseFlags(flags, args); done {
 		return exitCode
 	}
@@ -139,7 +140,7 @@ func runInstall(args []string, vaultRoot string, stdout, stderr io.Writer) int {
 		return report.Plan(stdout, result)
 	}, Warn: func(msg string) { fmt.Fprintln(stderr, msg) }})).Run(context.Background(), model.Operation{
 		Kind:    model.OperationInstall,
-		Install: model.InstallOptions{Inputs: flags.Args(), Enable: *enable, AllowDowngrade: *allowDowngrade, DryRun: *dryRun},
+		Install: model.InstallOptions{Inputs: flags.Args(), Enable: *enable, AllowDowngrade: *allowDowngrade, RequireChecksums: *requireChecksums, DryRun: *dryRun},
 	})
 	if err != nil {
 		if len(result.Results) != 0 {
@@ -163,6 +164,7 @@ func runUpdate(args []string, vaultRoot string, stdout, stderr io.Writer) int {
 	flags.SetOutput(stderr)
 	allowDowngrade := flags.Bool("allow-downgrade", false, "allow versions older than installed")
 	dryRun := flags.Bool("dry-run", false, "resolve and print the plan without changing the Vault")
+	requireChecksums := flags.Bool("require-checksums", false, "refuse release assets without published SHA-256 checksums")
 	enabledOnly := flags.Bool("enabled", false, "update enabled plugins only")
 	if exitCode, done := parseFlags(flags, args); done {
 		return exitCode
@@ -171,7 +173,7 @@ func runUpdate(args []string, vaultRoot string, stdout, stderr io.Writer) int {
 		return report.Plan(stdout, result)
 	}, Warn: func(msg string) { fmt.Fprintln(stderr, msg) }})).Run(context.Background(), model.Operation{
 		Kind:   model.OperationUpdate,
-		Update: model.UpdateOptions{Inputs: flags.Args(), EnabledOnly: *enabledOnly, AllowDowngrade: *allowDowngrade, DryRun: *dryRun},
+		Update: model.UpdateOptions{Inputs: flags.Args(), EnabledOnly: *enabledOnly, AllowDowngrade: *allowDowngrade, RequireChecksums: *requireChecksums, DryRun: *dryRun},
 	})
 	if err != nil {
 		if len(result.Results) != 0 {

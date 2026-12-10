@@ -95,6 +95,39 @@ plugin folder causes installation to fail before replacement. Updates preserve
 the installed plugin's `data.json`. See the
 [Obsidian 1.15.1 compatibility check](docs/obsidian-1.15.1.md) for details.
 
+## Plugin security
+
+Plugman checks `manifest.json`, `main.js`, and optional `styles.css` against
+GitHub's SHA-256 release asset digests when available. Missing digests produce
+a warning and permit installation. Malformed digests and checksum mismatches
+always fail preflight before Plugin State changes.
+
+Use `--require-checksums` with `install` or `update` to refuse assets without
+published digests. The option also applies to `--dry-run`:
+
+```sh
+plugman install --require-checksums dataview
+plugman update --require-checksums --dry-run
+```
+
+Plugman records local hashes for every downloaded asset. It checks replacement
+and installed files against those hashes before enabling or reloading plugins.
+For assets without published digests, these local hashes detect changes during
+installation; they do not verify the download against GitHub metadata.
+A failed installation check triggers restoration. `--dry-run` performs the same
+download checks. Read-only `info` and `outdated` results do not certify that a
+release can pass installation checks.
+
+Verified published checksums prove that downloaded bytes match GitHub's metadata. They cannot
+identify malicious code published by a maintainer or compromised account.
+Plugman does not verify build attestations, reproduce plugin builds, or consume
+Obsidian safety scorecards. Source Records contain repository and release
+references, not cryptographic proof of a build. Plugins run with Obsidian's
+access privileges after activation. Restore Points cannot undo changes that
+plugin code makes outside captured Plugin State.
+
+See [the verification decision](docs/adr/0031-verify-available-release-checksums.md).
+
 ## Build locally
 
 Use the Go version declared in `go.mod`. A normal development build is:

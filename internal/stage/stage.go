@@ -3,6 +3,8 @@ package stage
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kriss-spy/plugman/internal/source"
@@ -45,7 +48,9 @@ type Prepared struct {
 	Release   source.Release
 	Dir       string
 	BatchRoot string
-	cleanup   string
+	// AssetDigests records the downloaded bytes, including local hashes when GitHub has no digest.
+	AssetDigests map[string]string
+	cleanup      string
 }
 
 // Cleanup removes this prepared release or its complete preflight batch.
@@ -105,27 +110,48 @@ func (s *Stager) Stage(ctx context.Context, request Request) (prepared Prepared,
 		}
 	}()
 
+	originalRelease := request.Release
 	assets := []struct {
 		ref   source.AssetRef
 		name  string
 		limit int64
 	}{
-		{request.Release.Assets.Manifest, "manifest.json", s.maxManifestBytes},
-		{request.Release.Assets.MainJS, "main.js", s.maxMainJSBytes},
+		{originalRelease.Assets.Manifest, "manifest.json", s.maxManifestBytes},
+		{originalRelease.Assets.MainJS, "main.js", s.maxMainJSBytes},
 	}
-	if request.Release.Assets.Styles != nil {
+	if originalRelease.Assets.Styles != nil {
 		assets = append(assets, struct {
 			ref   source.AssetRef
 			name  string
 			limit int64
-		}{*request.Release.Assets.Styles, "styles.css", s.maxStylesBytes})
+		}{*originalRelease.Assets.Styles, "styles.css", s.maxStylesBytes})
 	}
-	for _, asset := range assets {
-		if err := s.download(ctx, request.Release, asset.ref, asset.name, filepath.Join(destination, asset.name), asset.limit); err != nil {
+	downloadCtx, cancelDownloads := context.WithCancel(ctx)
+	defer cancelDownloads()
+	downloadErrs := make([]error, len(assets))
+	downloadedDigests := make([]string, len(assets))
+	var downloadWG sync.WaitGroup
+	for index := range assets {
+		downloadWG.Add(1)
+		go func(i int) {
+			defer downloadWG.Done()
+			asset := assets[i]
+			digest, err := s.download(downloadCtx, originalRelease, asset.ref, asset.name, filepath.Join(destination, asset.name), asset.limit)
+			if err != nil {
+				downloadErrs[i] = err
+				cancelDownloads()
+				return
+			}
+			downloadedDigests[i] = digest
+		}(index)
+	}
+	downloadWG.Wait()
+	for _, err := range downloadErrs {
+		if err != nil {
 			return prepared, err
 		}
 	}
-	if err := validateDownloadedManifest(filepath.Join(destination, "manifest.json"), request.Release); err != nil {
+	if err := validateDownloadedManifest(filepath.Join(destination, "manifest.json"), originalRelease); err != nil {
 		return prepared, err
 	}
 	if err := verifyRegularAssets(destination, len(assets)); err != nil {
@@ -133,7 +159,11 @@ func (s *Stager) Stage(ctx context.Context, request Request) (prepared Prepared,
 	}
 
 	complete = true
-	return Prepared{Release: request.Release, Dir: destination, cleanup: destination}, nil
+	digests := make(map[string]string, len(assets))
+	for index, asset := range assets {
+		digests[asset.name] = downloadedDigests[index]
+	}
+	return Prepared{Release: originalRelease, AssetDigests: digests, Dir: destination, cleanup: destination}, nil
 }
 
 // Preflight stages the complete release batch before any caller-visible
@@ -158,19 +188,63 @@ func (s *Stager) Preflight(ctx context.Context, vaultRoot string, releases []sou
 		}
 	}()
 
-	prepared := make([]Prepared, 0, len(releases))
-	for index, release := range releases {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	prepared := make([]Prepared, len(releases))
+	stageErrs := make([]error, len(releases))
+	stageCtx, cancelStage := context.WithCancel(ctx)
+	defer cancelStage()
+
+	const maxStageConcurrency = 4
+	workers := min(len(releases), maxStageConcurrency)
+	if workers <= 1 {
+		for index, release := range releases {
+			if err := stageCtx.Err(); err != nil {
+				return nil, err
+			}
+			destination := filepath.Join(batchRoot, fmt.Sprintf("%03d-%s", index, release.PluginID))
+			item, err := s.Stage(stageCtx, Request{VaultRoot: vaultRoot, Destination: destination, Release: release})
+			if err != nil {
+				return nil, fmt.Errorf("stage plugin %q: %w", release.PluginID, err)
+			}
+			item.BatchRoot = batchRoot
+			item.cleanup = batchRoot
+			prepared[index] = item
 		}
-		destination := filepath.Join(batchRoot, fmt.Sprintf("%03d-%s", index, release.PluginID))
-		item, err := s.Stage(ctx, Request{VaultRoot: vaultRoot, Destination: destination, Release: release})
-		if err != nil {
-			return nil, fmt.Errorf("stage plugin %q: %w", release.PluginID, err)
+	} else {
+		jobs := make(chan int)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for index := range jobs {
+					if stageCtx.Err() != nil {
+						stageErrs[index] = stageCtx.Err()
+						continue
+					}
+					release := releases[index]
+					destination := filepath.Join(batchRoot, fmt.Sprintf("%03d-%s", index, release.PluginID))
+					item, err := s.Stage(stageCtx, Request{VaultRoot: vaultRoot, Destination: destination, Release: release})
+					if err != nil {
+						stageErrs[index] = fmt.Errorf("stage plugin %q: %w", release.PluginID, err)
+						cancelStage()
+						continue
+					}
+					item.BatchRoot = batchRoot
+					item.cleanup = batchRoot
+					prepared[index] = item
+				}
+			}()
 		}
-		item.BatchRoot = batchRoot
-		item.cleanup = batchRoot
-		prepared = append(prepared, item)
+		for index := range releases {
+			jobs <- index
+		}
+		close(jobs)
+		wg.Wait()
+		for _, err := range stageErrs {
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	keep = true
 	return prepared, nil
@@ -207,65 +281,73 @@ func (s *Stager) PreflightDryRun(ctx context.Context, _ string, releases []sourc
 	return prepared, nil
 }
 
-func (s *Stager) download(ctx context.Context, release source.Release, ref source.AssetRef, expectedName, path string, limit int64) error {
+func (s *Stager) download(ctx context.Context, release source.Release, ref source.AssetRef, expectedName, path string, limit int64) (string, error) {
 	if ref.Name != expectedName {
-		return fmt.Errorf("validate %s asset: expected asset name %q, got %q", expectedName, expectedName, ref.Name)
+		return "", fmt.Errorf("validate %s asset: expected asset name %q, got %q", expectedName, expectedName, ref.Name)
 	}
 	assetURL, err := s.validateInitialURL(release, ref)
 	if err != nil {
-		return fmt.Errorf("validate %s asset URL: %w", expectedName, err)
+		return "", fmt.Errorf("validate %s asset URL: %w", expectedName, err)
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL.String(), nil)
 	if err != nil {
-		return fmt.Errorf("download %s: %w", expectedName, err)
+		return "", fmt.Errorf("download %s: %w", expectedName, err)
+	}
+	if err := validateDigest(ref.Digest); err != nil {
+		return "", fmt.Errorf("validate %s digest: %w", expectedName, err)
 	}
 	request.Header.Set("Accept", "application/octet-stream")
 	response, err := s.client.Do(request)
 	if err != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return "", ctx.Err()
 		}
-		return fmt.Errorf("download %s: %w", expectedName, err)
+		return "", fmt.Errorf("download %s: %w", expectedName, err)
 	}
 	if response == nil || response.Body == nil {
-		return fmt.Errorf("download %s: HTTP client returned an empty response", expectedName)
+		return "", fmt.Errorf("download %s: HTTP client returned an empty response", expectedName)
 	}
 	defer response.Body.Close()
 	if response.Request == nil || response.Request.URL == nil {
-		return fmt.Errorf("validate final %s asset URL: HTTP client did not report its final request URL", expectedName)
+		return "", fmt.Errorf("validate final %s asset URL: HTTP client did not report its final request URL", expectedName)
 	}
 	if response.Request.URL.String() != assetURL.String() {
 		if err := s.validateFinalURL(response.Request.URL); err != nil {
-			return fmt.Errorf("validate final %s asset URL: %w", expectedName, err)
+			return "", fmt.Errorf("validate final %s asset URL: %w", expectedName, err)
 		}
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return fmt.Errorf("download %s: release service returned HTTP %d", expectedName, response.StatusCode)
+		return "", fmt.Errorf("download %s: release service returned HTTP %d", expectedName, response.StatusCode)
 	}
 	if response.ContentLength > limit {
-		return fmt.Errorf("download %s: asset exceeds %d-byte size limit", expectedName, limit)
+		return "", fmt.Errorf("download %s: asset exceeds %d-byte size limit", expectedName, limit)
 	}
 
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return fmt.Errorf("create staged %s: %w", expectedName, err)
+		return "", fmt.Errorf("create staged %s: %w", expectedName, err)
 	}
-	written, copyErr := io.Copy(file, io.LimitReader(response.Body, limit+1))
+	hasher := sha256.New()
+	written, copyErr := io.Copy(io.MultiWriter(file, hasher), io.LimitReader(response.Body, limit+1))
 	closeErr := file.Close()
 	if copyErr != nil {
-		return fmt.Errorf("download %s: %w", expectedName, copyErr)
+		return "", fmt.Errorf("download %s: %w", expectedName, copyErr)
 	}
 	if closeErr != nil {
-		return fmt.Errorf("close staged %s: %w", expectedName, closeErr)
+		return "", fmt.Errorf("close staged %s: %w", expectedName, closeErr)
 	}
 	if written > limit {
-		return fmt.Errorf("download %s: asset exceeds %d-byte size limit", expectedName, limit)
+		return "", fmt.Errorf("download %s: asset exceeds %d-byte size limit", expectedName, limit)
+	}
+	actualDigest := "sha256:" + hex.EncodeToString(hasher.Sum(nil))
+	if ref.Digest != "" && actualDigest != ref.Digest {
+		return "", fmt.Errorf("verify %s: SHA-256 checksum mismatch", expectedName)
 	}
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("validate staged %s: asset must be a regular file", expectedName)
+		return "", fmt.Errorf("validate staged %s: asset must be a regular file", expectedName)
 	}
-	return nil
+	return actualDigest, nil
 }
 
 func isGitHubReleaseDownloadStart(value *url.URL) bool {
@@ -507,4 +589,19 @@ func positiveOr(value, fallback int64) int64 {
 		return value
 	}
 	return fallback
+}
+
+// Missing digests are allowed; the Manager reports them or refuses strict requests.
+func validateDigest(digest string) error {
+	if digest == "" {
+		return nil
+	}
+	if !strings.HasPrefix(digest, "sha256:") || len(digest) != len("sha256:")+sha256.Size*2 {
+		return errors.New("release asset digest must use sha256 with 64 lowercase hexadecimal characters")
+	}
+	value := strings.TrimPrefix(digest, "sha256:")
+	if _, err := hex.DecodeString(value); err != nil || value != strings.ToLower(value) {
+		return errors.New("release asset digest must use sha256 with 64 lowercase hexadecimal characters")
+	}
+	return nil
 }

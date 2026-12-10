@@ -398,3 +398,28 @@ func (r *fakeCommandRunner) Run(_ context.Context, command obsidian.Command) ([]
 var _ obsidian.CommandRunner = (*fakeCommandRunner)(nil)
 var _ obsidian.RuntimeDetector = staticDetector{}
 var _ obsidian.RuntimeDetector = (*sequenceDetector)(nil)
+
+func TestCLIClientInspectBatchUsesSingleEval(t *testing.T) {
+	vault := t.TempDir()
+	runner := &fakeCommandRunner{
+		available: true,
+		outputs: []string{
+			`[{"present":true,"id":"alpha","version":"1.0.0","enabled":true,"loaded":true},{"present":false,"id":"","version":"","enabled":false,"loaded":false}]`,
+		},
+	}
+	client := obsidian.NewCLIClient(obsidian.CLIConfig{
+		Executable: "obsidian", VaultPath: vault, Runner: runner,
+		Detector: staticDetector{status: obsidian.RuntimeStatus{Running: true, CLISupported: true, SafeToInvoke: true}},
+	})
+	states, err := client.InspectBatch(context.Background(), []string{"alpha", "beta"})
+	if err != nil {
+		t.Fatalf("InspectBatch: %v", err)
+	}
+	if len(states) != 2 || !states[0].Present || states[0].ID != "alpha" || states[1].Present {
+		t.Fatalf("unexpected states: %+v", states)
+	}
+	// Exactly one vault check + one eval for both plugins.
+	if len(runner.commands) != 2 {
+		t.Fatalf("expected 2 commands (vault info=path + 1 eval), got %d: %+v", len(runner.commands), runner.commands)
+	}
+}

@@ -207,6 +207,13 @@ The official registry and GitHub are true external dependencies. Production uses
 - Repository source trees and build scripts are never executed.
 - Manifest ID, release version, minimum Obsidian version, and desktop-only metadata are validated.
 - Required assets must be present and regular files.
+- The resolver preserves GitHub's per-asset `digest` metadata for both official and direct GitHub releases.
+- Published digests must use `sha256:<64 lowercase hexadecimal characters>`. Invalid digests and mismatches fail preflight.
+- The Manager warns about missing digests by default. `install --require-checksums` and `update --require-checksums` reject missing digests before staging, including during dry-run.
+- Staging hashes every download within its size limit and returns local asset digests separately from published metadata. Missing published digests remain missing in release metadata.
+- The Manager passes the downloaded asset digests to the Change Engine. The engine verifies staged files, replacement files, and installed files before enabling configuration or live-runtime reload.
+- Missing or unexpected `styles.css` fails asset verification. A checksum failure after replacement triggers restoration.
+- Checksums prove agreement with GitHub metadata, not source equivalence or absence of malicious code. Source Records identify repositories and releases; they are not signed build attestations.
 - Archive or path traversal is rejected even if future asset formats introduce archives.
 - Asset replacement cannot follow symlinks outside the plugin directory.
 - Restore and staging paths are derived from validated plugin IDs, never raw input strings.

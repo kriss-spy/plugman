@@ -33,11 +33,12 @@ type Operation struct {
 
 // UpdateOptions configures a targeted update operation.
 type UpdateOptions struct {
-	Inputs          []string
-	ObsidianVersion string
-	EnabledOnly     bool
-	AllowDowngrade  bool
-	DryRun          bool
+	Inputs           []string
+	ObsidianVersion  string
+	EnabledOnly      bool
+	AllowDowngrade   bool
+	RequireChecksums bool
+	DryRun           bool
 }
 
 type OutdatedOptions struct {
@@ -68,11 +69,12 @@ type InfoOptions struct {
 
 // InstallOptions configures installation planning and application.
 type InstallOptions struct {
-	Inputs          []string
-	ObsidianVersion string
-	Enable          bool
-	AllowDowngrade  bool
-	DryRun          bool
+	Inputs           []string
+	ObsidianVersion  string
+	Enable           bool
+	AllowDowngrade   bool
+	RequireChecksums bool
+	DryRun           bool
 }
 
 // ListOptions configures a list operation.

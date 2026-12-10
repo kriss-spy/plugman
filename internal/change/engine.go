@@ -3,12 +3,14 @@ package change
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/kriss-spy/plugman/internal/provenance"
@@ -39,6 +41,8 @@ type PreparedChange struct {
 	PluginID  string
 	Kind      Kind
 	StagedDir string
+	// AssetDigests pins verified release bytes for this operation. Nil uses local staged bytes.
+	AssetDigests map[string]string
 	// SourceRecord is persisted for explicit GitHub installations and updates.
 	SourceRecord *SourceRecord
 	Enabled      EnabledDirective
@@ -153,7 +157,7 @@ func (e *Engine) applyLocked(ctx context.Context, change PreparedChange, runtime
 	if err := ctx.Err(); err != nil {
 		return outcome, err
 	}
-	paths, stagedManifest, err := validatePrepared(change)
+	paths, stagedManifest, err := validatePreparedMetadata(change)
 	if err != nil {
 		return outcome, err
 	}
@@ -178,12 +182,19 @@ func (e *Engine) applyLocked(ctx context.Context, change PreparedChange, runtime
 	priorEnabled := contains(enabled, change.PluginID)
 	priorPresent, _ := directoryPresence(paths.plugin)
 
-	prepared, err := prepareReplacement(change, paths, priorPresent)
+	prepared, copiedDigests, err := prepareReplacement(change, paths, priorPresent)
 	if err != nil {
 		return outcome, err
 	}
 	if prepared != "" {
 		defer os.RemoveAll(prepared)
+	}
+	if change.Kind != Uninstall {
+		if change.AssetDigests == nil {
+			change.AssetDigests = copiedDigests
+		} else if err := compareAssetDigests(copiedDigests, change.AssetDigests); err != nil {
+			return outcome, err
+		}
 	}
 
 	j := journal{
@@ -211,6 +222,9 @@ func (e *Engine) applyLocked(ctx context.Context, change PreparedChange, runtime
 	}
 
 	mutateErr := e.replace(change, paths, prepared, &j)
+	if mutateErr == nil && change.Kind != Uninstall {
+		mutateErr = verifyInstalledAssets(paths.plugin, stagedManifest, change.AssetDigests)
+	}
 	if mutateErr == nil {
 		mutateErr = setEnabled(paths.enabled, enabled, change.PluginID, desiredEnabled(change.Enabled, priorEnabled))
 		if mutateErr == nil {
@@ -219,7 +233,7 @@ func (e *Engine) applyLocked(ctx context.Context, change PreparedChange, runtime
 		}
 	}
 	if mutateErr == nil {
-		mutateErr = verify(change, paths.plugin, stagedManifest, desiredEnabled(change.Enabled, priorEnabled), paths.enabled)
+		mutateErr = verify(change, paths.plugin, desiredEnabled(change.Enabled, priorEnabled), paths.enabled)
 	}
 	if mutateErr == nil && runtime != nil {
 		mutateErr = runtime.Commit(rollbackCtx)
@@ -332,6 +346,19 @@ type manifest struct {
 }
 
 func validatePrepared(change PreparedChange) (vaultPaths, manifest, error) {
+	paths, m, err := validatePreparedMetadata(change)
+	if err != nil {
+		return paths, m, err
+	}
+	if change.Kind != Uninstall && change.AssetDigests != nil {
+		if err := verifyAssetDigests(change.StagedDir, change.AssetDigests); err != nil {
+			return paths, m, err
+		}
+	}
+	return paths, m, nil
+}
+
+func validatePreparedMetadata(change PreparedChange) (vaultPaths, manifest, error) {
 	var m manifest
 	if !validPluginID(change.PluginID) {
 		return vaultPaths{}, m, fmt.Errorf("invalid plugin ID %q", change.PluginID)
@@ -427,28 +454,32 @@ func validateTarget(change PreparedChange, target string) error {
 	return nil
 }
 
-func prepareReplacement(change PreparedChange, paths vaultPaths, priorPresent bool) (string, error) {
+func prepareReplacement(change PreparedChange, paths vaultPaths, priorPresent bool) (string, map[string]string, error) {
 	if change.Kind == Uninstall && !change.KeepData {
-		return "", nil
+		return "", nil, nil
 	}
 	if err := os.MkdirAll(paths.staging, 0o700); err != nil {
-		return "", fmt.Errorf("create same-filesystem staging: %w", err)
+		return "", nil, fmt.Errorf("create same-filesystem staging: %w", err)
 	}
 	prepared, err := os.MkdirTemp(paths.staging, change.PluginID+"-")
 	if err != nil {
-		return "", fmt.Errorf("create prepared plugin: %w", err)
+		return "", nil, fmt.Errorf("create prepared plugin: %w", err)
 	}
-	fail := func(err error) (string, error) { os.RemoveAll(prepared); return "", err }
+	fail := func(err error) (string, map[string]string, error) { os.RemoveAll(prepared); return "", nil, err }
+	var copiedDigests map[string]string
 	if change.Kind != Uninstall {
+		copiedDigests = make(map[string]string, 3)
 		for _, name := range []string{"main.js", "manifest.json", "styles.css"} {
 			src := filepath.Join(change.StagedDir, name)
 			if err := optionalRegular(src); err != nil {
 				return fail(err)
 			}
 			if _, err := os.Stat(src); err == nil {
-				if err := copyRegular(src, filepath.Join(prepared, name)); err != nil {
+				digest, err := copyRegularHashed(src, filepath.Join(prepared, name))
+				if err != nil {
 					return fail(err)
 				}
+				copiedDigests[name] = digest
 			}
 		}
 		if change.SourceRecord != nil {
@@ -478,9 +509,9 @@ func prepareReplacement(change PreparedChange, paths vaultPaths, priorPresent bo
 		if err := os.Remove(prepared); err != nil {
 			return fail(fmt.Errorf("remove empty prepared plugin: %w", err))
 		}
-		return "", nil
+		return "", nil, nil
 	}
-	return prepared, nil
+	return prepared, copiedDigests, nil
 }
 
 func requireRegular(path string) error {
@@ -503,30 +534,39 @@ func optionalRegular(path string) error {
 }
 
 func copyRegular(src, dst string) error {
+	_, err := copyRegularHashed(src, dst)
+	return err
+}
+
+func copyRegularHashed(src, dst string) (string, error) {
 	if err := requireRegular(src); err != nil {
-		return err
+		return "", err
 	}
 	in, err := os.Open(src)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer in.Close()
 	info, err := in.Stat()
 	if err != nil {
-		return err
+		return "", err
 	}
 	pathInfo, err := os.Lstat(src)
 	if err != nil || !os.SameFile(info, pathInfo) {
-		return errors.New("source changed while it was being opened")
+		return "", errors.New("source changed while it was being opened")
 	}
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, info.Mode().Perm())
 	if err != nil {
-		return err
+		return "", err
 	}
-	_, copyErr := io.Copy(out, in)
+	hasher := sha256.New()
+	_, copyErr := io.Copy(io.MultiWriter(out, hasher), in)
 	syncErr := out.Sync()
 	closeErr := out.Close()
-	return errors.Join(copyErr, syncErr, closeErr)
+	if err := errors.Join(copyErr, syncErr, closeErr); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("sha256:%x", hasher.Sum(nil)), nil
 }
 
 func directoryPresence(path string) (bool, error) {
@@ -554,7 +594,7 @@ func desiredEnabled(d EnabledDirective, prior bool) bool {
 	}
 }
 
-func verify(change PreparedChange, plugin string, staged manifest, enabled bool, enabledPath string) error {
+func verify(change PreparedChange, plugin string, enabled bool, enabledPath string) error {
 	if change.Kind == Uninstall {
 		if change.KeepData {
 			for _, name := range []string{"main.js", "manifest.json", "styles.css", ".plugman.json"} {
@@ -564,15 +604,6 @@ func verify(change PreparedChange, plugin string, staged manifest, enabled bool,
 			}
 		} else if _, err := os.Lstat(plugin); !os.IsNotExist(err) {
 			return fmt.Errorf("verify uninstall: plugin directory remains")
-		}
-	} else {
-		data, err := os.ReadFile(filepath.Join(plugin, "manifest.json"))
-		var got manifest
-		if err != nil || json.Unmarshal(data, &got) != nil || got != staged {
-			return fmt.Errorf("verify installed manifest")
-		}
-		if err := requireRegular(filepath.Join(plugin, "main.js")); err != nil {
-			return fmt.Errorf("verify installed main.js: %w", err)
 		}
 	}
 	ids, err := readEnabled(enabledPath)
@@ -618,6 +649,11 @@ func setEnabled(path string, current []string, id string, wanted bool) error {
 	if wanted && !found {
 		next = append(next, id)
 	}
+	if current != nil && slices.Equal(current, next) {
+		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+			return nil
+		}
+	}
 	return atomicJSON(path, next)
 }
 
@@ -660,4 +696,82 @@ func atomicJSON(path string, value any) error {
 		return err
 	}
 	return os.Rename(tmpName, path)
+}
+
+func assetDigests(directory string) (map[string]string, error) {
+	digests, _, err := assetDigestsWithManifest(directory)
+	return digests, err
+}
+
+func assetDigestsWithManifest(directory string) (map[string]string, []byte, error) {
+	digests := make(map[string]string, 3)
+	var manifestBytes []byte
+	for _, name := range []string{"manifest.json", "main.js", "styles.css"} {
+		path := filepath.Join(directory, name)
+		if name == "styles.css" {
+			if _, err := os.Lstat(path); os.IsNotExist(err) {
+				continue
+			}
+		}
+		if err := requireRegular(path); err != nil {
+			return nil, nil, err
+		}
+		if name == "manifest.json" {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return nil, nil, err
+			}
+			manifestBytes = data
+			sum := sha256.Sum256(data)
+			digests[name] = fmt.Sprintf("sha256:%x", sum)
+			continue
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, nil, err
+		}
+		hasher := sha256.New()
+		_, readErr := io.Copy(hasher, file)
+		closeErr := file.Close()
+		if err := errors.Join(readErr, closeErr); err != nil {
+			return nil, nil, err
+		}
+		digests[name] = fmt.Sprintf("sha256:%x", hasher.Sum(nil))
+	}
+	return digests, manifestBytes, nil
+}
+
+func compareAssetDigests(actual, expected map[string]string) error {
+	if len(expected) != len(actual) {
+		return errors.New("verify plugin assets: asset set differs from verified release")
+	}
+	for name, digest := range actual {
+		if expected[name] != digest {
+			return fmt.Errorf("verify %s: SHA-256 checksum mismatch", name)
+		}
+	}
+	return nil
+}
+
+func verifyAssetDigests(directory string, expected map[string]string) error {
+	actual, _, err := assetDigestsWithManifest(directory)
+	if err != nil {
+		return fmt.Errorf("verify plugin assets: %w", err)
+	}
+	return compareAssetDigests(actual, expected)
+}
+
+func verifyInstalledAssets(directory string, staged manifest, expected map[string]string) error {
+	actual, manifestBytes, err := assetDigestsWithManifest(directory)
+	if err != nil {
+		return fmt.Errorf("verify plugin assets: %w", err)
+	}
+	if err := compareAssetDigests(actual, expected); err != nil {
+		return err
+	}
+	var got manifest
+	if json.Unmarshal(manifestBytes, &got) != nil || got != staged {
+		return fmt.Errorf("verify installed manifest")
+	}
+	return nil
 }

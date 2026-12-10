@@ -2,12 +2,16 @@ package stage
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kriss-spy/plugman/internal/source"
 )
@@ -23,7 +27,7 @@ func TestStageDownloadsAndValidatesReleaseAssets(t *testing.T) {
 	destination := filepath.Join(vault, ".obsidian", ".plugman", "staging", "operation", "demo")
 
 	prepared, err := New(Config{Client: server.Client(), AllowedTestOrigins: []string{server.URL}}).Stage(
-		context.Background(), Request{VaultRoot: vault, Destination: destination, Release: testRelease(server.URL, "demo", "2.0.0")},
+		context.Background(), Request{VaultRoot: vault, Destination: destination, Release: testRelease(server.URL, "demo", "2.0.0", server.assets)},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -50,7 +54,7 @@ func TestStageDoesNotDownloadBundledSettings(t *testing.T) {
 		"/data.json":     `{"untrusted":true}`,
 	})
 	vault := testVault(t)
-	release := testRelease(server.URL, "demo", "2.0.0")
+	release := testRelease(server.URL, "demo", "2.0.0", server.assets)
 	release.Assets.Styles = nil
 	destination := filepath.Join(vault, ".obsidian", ".plugman", "staging", "demo")
 	prepared, err := New(Config{Client: server.Client(), AllowedTestOrigins: []string{server.URL}}).Stage(context.Background(), Request{
@@ -83,7 +87,7 @@ func TestStageRejectsManifestMismatchAndCleansPartialDestination(t *testing.T) {
 			server := assetServer(t, map[string]string{"/manifest.json": test.manifest, "/main.js": "plugin code"})
 			vault := testVault(t)
 			destination := filepath.Join(vault, ".obsidian", ".plugman", "staging", "demo")
-			release := testRelease(server.URL, "demo", "2.0.0")
+			release := testRelease(server.URL, "demo", "2.0.0", server.assets)
 			release.Assets.Styles = nil
 
 			_, err := New(Config{Client: server.Client(), AllowedTestOrigins: []string{server.URL}}).Stage(
@@ -106,7 +110,7 @@ func TestStageRejectsOversizedAssetsAndNonHTTPSURLs(t *testing.T) {
 		"/main.js":       "too large",
 	})
 	vault := testVault(t)
-	release := testRelease(server.URL, "demo", "2.0.0")
+	release := testRelease(server.URL, "demo", "2.0.0", server.assets)
 	release.Assets.Styles = nil
 
 	_, err := New(Config{Client: server.Client(), AllowedTestOrigins: []string{server.URL}, MaxMainJSBytes: 3}).Stage(
@@ -163,9 +167,9 @@ func TestPreflightStagesWholeBatchInDeclarationOrderAndCleansOnFailure(t *testin
 		"/second/main.js":       "second",
 	})
 	vault := testVault(t)
-	first := testRelease(server.URL+"/first", "first", "1.0.0")
+	first := testRelease(server.URL+"/first", "first", "1.0.0", server.assets)
 	first.Assets.Styles = nil
-	second := testRelease(server.URL+"/second", "second", "1.0.0")
+	second := testRelease(server.URL+"/second", "second", "1.0.0", server.assets)
 	second.Assets.Styles = nil
 	stager := New(Config{Client: server.Client(), AllowedTestOrigins: []string{server.URL}})
 
@@ -205,7 +209,7 @@ func TestPreflightDryRunUsesDisposableExternalStagingAndCleansIt(t *testing.T) {
 		"/main.js":       "plugin",
 	})
 	vault := testVault(t)
-	release := testRelease(server.URL, "demo", "1.0.0")
+	release := testRelease(server.URL, "demo", "1.0.0", server.assets)
 	release.Assets.Styles = nil
 	stager := New(Config{Client: server.Client(), AllowedTestOrigins: []string{server.URL}})
 
@@ -302,13 +306,27 @@ func testVault(t *testing.T) string {
 	return vault
 }
 
-func testRelease(base, id, version string) source.Release {
+func testRelease(base, id, version string, fixture ...map[string]string) source.Release {
+	bodies := map[string]string{
+		"/manifest.json": fmt.Sprintf(`{"id":%q,"name":"Demo","version":%q,"minAppVersion":"1.5.0"}`, id, version),
+		"/main.js":       "plugin code", "/styles.css": "body {}",
+	}
+	if len(fixture) != 0 {
+		bodies = fixture[0]
+	}
+	digest := func(name string) string {
+		body := bodies[strings.TrimPrefix(base, "http://assets.test")+"/"+name]
+		if !strings.HasPrefix(base, "http://assets.test") {
+			body = bodies["/"+name]
+		}
+		return fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(body)))
+	}
 	return source.Release{
 		PluginID: id, Repository: "owner/" + id, Version: version, MinimumObsidianVersion: "1.5.0",
 		Assets: source.ReleaseAssets{
-			Manifest: source.AssetRef{Name: "manifest.json", URL: base + "/manifest.json"},
-			MainJS:   source.AssetRef{Name: "main.js", URL: base + "/main.js"},
-			Styles:   &source.AssetRef{Name: "styles.css", URL: base + "/styles.css"},
+			Manifest: source.AssetRef{Name: "manifest.json", URL: base + "/manifest.json", Digest: digest("manifest.json")},
+			MainJS:   source.AssetRef{Name: "main.js", URL: base + "/main.js", Digest: digest("main.js")},
+			Styles:   &source.AssetRef{Name: "styles.css", URL: base + "/styles.css", Digest: digest("styles.css")},
 		},
 	}
 }
@@ -351,5 +369,150 @@ func assertContents(t *testing.T, path, want string) {
 	got, err := os.ReadFile(path)
 	if err != nil || string(got) != want {
 		t.Fatalf("%s = %q, err=%v, want %q", path, got, err, want)
+	}
+}
+
+func TestPreflightRejectsUnverifiedAssetsAndRemovesWholeBatch(t *testing.T) {
+	for _, name := range []string{"manifest.json", "main.js", "styles.css"} {
+		for _, problem := range []string{"malformed", "unsupported", "mismatch", "changed bytes"} {
+			t.Run(name+"/"+problem, func(t *testing.T) {
+				server := assetServer(t, map[string]string{
+					"/manifest.json": `{"id":"demo","name":"Demo","version":"2.0.0","minAppVersion":"1.5.0"}`,
+					"/main.js":       "plugin code", "/styles.css": "body {}",
+				})
+				release := testRelease(server.URL, "demo", "2.0.0", server.assets)
+				ref := &release.Assets.Manifest
+				if name == "main.js" {
+					ref = &release.Assets.MainJS
+				}
+				if name == "styles.css" {
+					ref = release.Assets.Styles
+				}
+				switch problem {
+				case "malformed":
+					ref.Digest = "sha256:xyz"
+				case "unsupported":
+					ref.Digest = "sha512:" + strings.Repeat("0", 128)
+				case "mismatch":
+					ref.Digest = "sha256:" + strings.Repeat("0", 64)
+				case "changed bytes":
+					server.assets["/"+name] += "tampered"
+				}
+				vault := testVault(t)
+				// The first release succeeds, then the bad release must remove the entire batch.
+				good := testRelease(server.URL, "demo", "2.0.0", server.assets)
+				if problem == "changed bytes" && name == "manifest.json" {
+					// Preserve valid JSON so the first release passes manifest validation.
+					server.assets["/manifest.json"] = strings.TrimSuffix(server.assets["/manifest.json"], "tampered") + " "
+					good = testRelease(server.URL, "demo", "2.0.0", server.assets)
+				}
+				_, err := New(Config{Client: server.Client(), AllowedTestOrigins: []string{server.URL}}).Preflight(context.Background(), vault, []source.Release{good, release})
+				if err == nil || (!strings.Contains(err.Error(), "digest") && !strings.Contains(err.Error(), "checksum mismatch")) {
+					t.Fatalf("expected integrity failure, got %v", err)
+				}
+				entries, err := os.ReadDir(filepath.Join(vault, ".obsidian", ".plugman", "staging"))
+				if err != nil || len(entries) != 0 {
+					t.Fatalf("failed batch retained staging: %v, %v", entries, err)
+				}
+			})
+		}
+	}
+}
+
+func TestStageRecordsLocalHashesWithoutClaimingPublishedDigests(t *testing.T) {
+	server := assetServer(t, map[string]string{
+		"/manifest.json": `{"id":"demo","name":"Demo","version":"2.0.0","minAppVersion":"1.5.0"}`,
+		"/main.js":       "plugin code", "/styles.css": "body {}",
+	})
+	release := testRelease(server.URL, "demo", "2.0.0", server.assets)
+	release.Assets.Manifest.Digest = ""
+	release.Assets.MainJS.Digest = ""
+	release.Assets.Styles.Digest = ""
+	vault := testVault(t)
+	prepared, err := New(Config{Client: server.Client(), AllowedTestOrigins: []string{server.URL}}).Stage(context.Background(), Request{
+		VaultRoot: vault, Destination: filepath.Join(vault, ".obsidian", ".plugman", "staging", "demo"), Release: release,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.Cleanup()
+	for name, body := range server.assets {
+		if prepared.AssetDigests[strings.TrimPrefix(name, "/")] != fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(body))) {
+			t.Fatalf("missing local baseline for %s: %+v", name, prepared.AssetDigests)
+		}
+	}
+	if prepared.Release.Assets.Manifest.Digest != "" || prepared.Release.Assets.MainJS.Digest != "" || prepared.Release.Assets.Styles.Digest != "" || release.Assets.Styles.Digest != "" {
+		t.Fatal("local hash was represented as a published digest")
+	}
+}
+
+func TestPreflightStagesConcurrentlyAndPreservesOrder(t *testing.T) {
+	started := make(chan string, 2)
+	releaseCh := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/a/manifest.json":
+			_, _ = io.WriteString(w, `{"id":"alpha","name":"Alpha","version":"1.0.0","minAppVersion":"1.5.0"}`)
+		case "/b/manifest.json":
+			_, _ = io.WriteString(w, `{"id":"beta","name":"Beta","version":"1.0.0","minAppVersion":"1.5.0"}`)
+		case "/a/main.js":
+			started <- "alpha"
+			<-releaseCh
+			_, _ = io.WriteString(w, "alpha code")
+		case "/b/main.js":
+			started <- "beta"
+			<-releaseCh
+			_, _ = io.WriteString(w, "beta code")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	makeRel := func(id, prefix string) source.Release {
+		return source.Release{
+			PluginID: id, Repository: "owner/" + id, Version: "1.0.0", MinimumObsidianVersion: "1.5.0",
+			Assets: source.ReleaseAssets{
+				Manifest: source.AssetRef{Name: "manifest.json", URL: server.URL + "/" + prefix + "/manifest.json"},
+				MainJS:   source.AssetRef{Name: "main.js", URL: server.URL + "/" + prefix + "/main.js"},
+			},
+		}
+	}
+
+	vault := testVault(t)
+	done := make(chan []Prepared, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		items, err := New(Config{Client: server.Client(), AllowedTestOrigins: []string{server.URL}}).Preflight(
+			context.Background(), vault, []source.Release{makeRel("alpha", "a"), makeRel("beta", "b")},
+		)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		done <- items
+	}()
+
+	// Both releases must reach main.js concurrently before either is released.
+	for range 2 {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			close(releaseCh)
+			t.Fatal("Preflight did not stage releases concurrently")
+		}
+	}
+	close(releaseCh)
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("Preflight failed: %v", err)
+	case items := <-done:
+		defer items[0].Cleanup()
+		if len(items) != 2 || items[0].Release.PluginID != "alpha" || items[1].Release.PluginID != "beta" {
+			t.Fatalf("unexpected order: %+v", items)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Preflight")
 	}
 }

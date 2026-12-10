@@ -159,6 +159,12 @@ func sameVaultRoot(target, selected string) (bool, error) {
 	return target == selected, nil
 }
 
+// BatchInspector is an optional capability for inspecting multiple plugins in a
+// single Obsidian CLI eval call, reducing subprocess overhead on batch operations.
+type BatchInspector interface {
+	InspectBatch(ctx context.Context, pluginIDs []string) ([]PluginState, error)
+}
+
 func (c *CLIClient) Inspect(ctx context.Context, pluginID string) (PluginState, error) {
 	id, err := json.Marshal(pluginID)
 	if err != nil {
@@ -174,6 +180,29 @@ func (c *CLIClient) Inspect(ctx context.Context, pluginID string) (PluginState, 
 		return PluginState{}, fmt.Errorf("decode plugin state: %w", err)
 	}
 	return state, nil
+}
+
+func (c *CLIClient) InspectBatch(ctx context.Context, pluginIDs []string) ([]PluginState, error) {
+	if len(pluginIDs) == 0 {
+		return []PluginState{}, nil
+	}
+	ids, err := json.Marshal(pluginIDs)
+	if err != nil {
+		return nil, fmt.Errorf("encode plugin IDs: %w", err)
+	}
+	code := `(function(){const ids=` + string(ids) + `;const p=app.plugins;return JSON.stringify(ids.map(id=>{const m=p&&p.manifests&&p.manifests[id];return m?{present:true,id:m.id,version:m.version,enabled:p.enabledPlugins.has(id),loaded:!!p.plugins[id]}:{present:false,id:"",version:"",enabled:false,loaded:false}}))})()`
+	output, err := c.run(ctx, "eval", "code="+code)
+	if err != nil {
+		return nil, fmt.Errorf("inspect plugins: %w", err)
+	}
+	var states []PluginState
+	if err := decodeEvalJSON(output, &states); err != nil {
+		return nil, fmt.Errorf("decode plugin states: %w", err)
+	}
+	if len(states) != len(pluginIDs) {
+		return nil, fmt.Errorf("decode plugin states: expected %d states, got %d", len(pluginIDs), len(states))
+	}
+	return states, nil
 }
 
 // decodeEvalJSON strips the Obsidian CLI's return-value marker before decoding
@@ -277,4 +306,5 @@ func (ExecCommandRunner) Run(ctx context.Context, command Command) ([]byte, erro
 }
 
 var _ Client = (*CLIClient)(nil)
+var _ BatchInspector = (*CLIClient)(nil)
 var _ CommandRunner = ExecCommandRunner{}

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -181,10 +182,11 @@ func (r *GitHubResolver) resolveNewest(ctx context.Context, repository string, t
 		}
 	}
 
-	var selectedRelease Release
-	var selectedProvenance GitHubProvenance
-	var selectedVersion semver
-	found := false
+	type versionedCandidate struct {
+		release githubRelease
+		version semver
+	}
+	candidates := make([]versionedCandidate, 0, len(releases))
 	for _, candidate := range releases {
 		if candidate.Draft || candidate.Prerelease {
 			continue
@@ -193,13 +195,17 @@ func (r *GitHubResolver) resolveNewest(ctx context.Context, repository string, t
 		if err != nil || version.hasPrerelease() {
 			continue
 		}
-		if found && version.compare(selectedVersion) <= 0 {
-			continue
-		}
 		if _, err := requiredAssets(candidate.Assets); err != nil {
 			continue
 		}
-		release, provenance, err := r.validateRelease(ctx, repository, candidate, candidate.TagName, target, false)
+		candidates = append(candidates, versionedCandidate{release: candidate, version: version})
+	}
+	slices.SortStableFunc(candidates, func(a, b versionedCandidate) int {
+		return b.version.compare(a.version)
+	})
+
+	for _, candidate := range candidates {
+		release, provenance, err := r.validateRelease(ctx, repository, candidate.release, candidate.release.TagName, target, false)
 		if err != nil {
 			var sourceErr *Error
 			if errors.As(err, &sourceErr) && sourceErr.Code == ErrorNoCompatibleRelease {
@@ -207,13 +213,9 @@ func (r *GitHubResolver) resolveNewest(ctx context.Context, repository string, t
 			}
 			return Release{}, GitHubProvenance{}, err
 		}
-		selectedRelease, selectedProvenance, selectedVersion = release, provenance, version
-		found = true
+		return release, provenance, nil
 	}
-	if !found {
-		return Release{}, GitHubProvenance{}, &Error{Code: ErrorNoCompatibleRelease, Operation: "select GitHub release", Message: fmt.Sprintf("no stable release supports Obsidian %s", target.original)}
-	}
-	return selectedRelease, selectedProvenance, nil
+	return Release{}, GitHubProvenance{}, &Error{Code: ErrorNoCompatibleRelease, Operation: "select GitHub release", Message: fmt.Sprintf("no stable release supports Obsidian %s", target.original)}
 }
 
 func (r *GitHubResolver) validateRelease(ctx context.Context, repository string, selected githubRelease, exactTag string, target semver, allowPrerelease bool) (Release, GitHubProvenance, error) {
