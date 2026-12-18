@@ -20,46 +20,14 @@ Windows PowerShell:
 irm https://github.com/kriss-spy/plugman/releases/latest/download/install.ps1 | iex
 ```
 
-Both installers select the correct CPU architecture, verify the release
-checksum, install without administrator access, and add Plugman to the user
-`PATH`. Open a new terminal afterward. Developers with Go installed may instead
-run `go install github.com/kriss-spy/plugman/cmd/plugman@latest`.
+with Go installed:
+```
+go install github.com/kriss-spy/plugman/cmd/plugman@latest
+```
 
 To install without changing `PATH`, set `PLUGMAN_NO_MODIFY_PATH=1` before the
 macOS/Linux command. In PowerShell, run
 `$env:PLUGMAN_NO_MODIFY_PATH="1"` before the Windows command.
-
-## Uninstall
-
-Plugman has no uninstall command for itself; removing the executable and the
-user `PATH` entry is all that is required. Uninstalling Plugman never touches
-the plugins it manages inside a Vault; uninstall those from the Vault with
-`plugman uninstall <ids...>` or Obsidian itself first, if you want them gone.
-
-macOS or Linux (the default install directory is `~/.local/bin`):
-
-```sh
-rm ~/.local/bin/plugman
-```
-
-Then remove the `export PATH='...'` line the installer added to your shell
-profile (~/.zshrc, ~/.profile, or a fish `fish_add_path` line).
-
-Windows PowerShell (the default install directory is
-`%LOCALAPPDATA%\Programs\plugman\bin`):
-
-```powershell
-Remove-Item "$env:LOCALAPPDATA\Programs\plugman" -Recurse -Force
-```
-
-Then remove the `Plugman` directory from your user `PATH`
-(`System Properties > Environment Variables`, or
-`[Environment]::SetEnvironmentVariable` in PowerShell).
-
-If you installed with `go install`, uninstall with
-`go clean -i github.com/kriss-spy/plugman/cmd/plugman` and delete the binary
-from your `GOBIN`. To leave the executable in place but out of the shell
-`PATH`, only revert the `PATH` changes the installer made.
 
 ## Use
 
@@ -162,3 +130,39 @@ a published tag.
 - [Domain language](CONTEXT.md)
 - [Decision records](docs/adr/)
 - [Original research handoff](handoff-YINpVx.md)
+
+## Uninstall
+
+Plugman has no uninstall command for itself; removing the executable and the
+user `PATH` entry is all that is required. Uninstalling Plugman never touches
+the plugins it manages inside a Vault.
+
+macOS or Linux (the default install directory is `~/.local/bin`):
+
+```sh
+rm ~/.local/bin/plugman
+```
+
+Then remove the `export PATH='...'` line the installer added to your shell
+profile (~/.zshrc, ~/.profile, or a fish `fish_add_path` line).
+
+Windows PowerShell (the default install directory is
+`%LOCALAPPDATA%\Programs\plugman\bin`):
+
+```powershell
+Remove-Item "$env:LOCALAPPDATA\Programs\plugman" -Recurse -Force
+```
+
+Then remove the `Plugman` directory from your user `PATH`
+(`System Properties > Environment Variables`, or
+`[Environment]::SetEnvironmentVariable` in PowerShell).
+
+from `go install`:
+
+```
+go clean -i github.com/kriss-spy/plugman/cmd/plugman
+```
+
+and delete the binary
+from your `GOBIN`. To leave the executable in place but out of the shell
+`PATH`, only revert the `PATH` changes the installer made.
